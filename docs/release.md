@@ -1,6 +1,6 @@
 # Release
 
-Packages are versioned with the Novolis platform `2026.1.*` line and published to GitHub Packages by the repository merge workflow.
+Packages are versioned with the Novolis platform `2027.0.*` line and published to GitHub Packages by the repository merge workflow.
 
 Before release:
 

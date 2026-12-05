@@ -78,22 +78,12 @@ internal sealed class HttpTokenAcquirer(
         CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(request.TokenEndpoint))
-        {
             throw new InvalidOperationException("TokenEndpoint must be configured.");
-        }
 
         HttpTokenEndpoint.EnsureAllowed(request.TokenEndpoint);
-
-        cache.TryGet(cacheKey, out var previous, includeExpired: true);
-        var refreshToken = previous?.RefreshToken ?? request.RefreshToken;
-        var useRefresh = request.Grant == HttpTokenGrantKind.RefreshToken;
-        if (useRefresh && string.IsNullOrWhiteSpace(refreshToken))
-        {
-            throw new InvalidOperationException("A refresh token is required.");
-        }
-
-        var form = useRefresh
-            ? RefreshForm(request, refreshToken!)
+        var refresh = ResolveRefresh(request, cacheKey);
+        var form = refresh.UseRefresh
+            ? RefreshForm(request, refresh.Token!)
             : ClientCredentialsForm(request);
         using var message = new HttpRequestMessage(HttpMethod.Post, request.TokenEndpoint)
         {
@@ -101,6 +91,28 @@ internal sealed class HttpTokenAcquirer(
         };
         var client = httpClientFactory.CreateClient(HttpTokenClient.Name);
         using var response = await client.SendAsync(message, cancellationToken);
+        var tokenResponse = await ReadTokenResponseAsync(request, response, cancellationToken);
+        return Store(request, cacheKey, tokenResponse, refresh);
+    }
+
+    private readonly record struct RefreshChoice(bool UseRefresh, string? Token);
+
+    private RefreshChoice ResolveRefresh(HttpTokenAcquisitionRequest request, string cacheKey)
+    {
+        cache.TryGet(cacheKey, out var previous, includeExpired: true);
+        var refreshToken = previous?.RefreshToken ?? request.RefreshToken;
+        var useRefresh = request.Grant == HttpTokenGrantKind.RefreshToken;
+        if (useRefresh && string.IsNullOrWhiteSpace(refreshToken))
+            throw new InvalidOperationException("A refresh token is required.");
+
+        return new RefreshChoice(useRefresh, refreshToken);
+    }
+
+    private async Task<OAuthTokenResponse> ReadTokenResponseAsync(
+        HttpTokenAcquisitionRequest request,
+        HttpResponseMessage response,
+        CancellationToken cancellationToken)
+    {
         var body = await response.Content.ReadAsStringAsync(cancellationToken);
         OAuthTokenResponse tokenResponse;
         try
@@ -115,6 +127,15 @@ internal sealed class HttpTokenAcquirer(
             throw;
         }
 
+        RejectTokenError(request, response, tokenResponse);
+        return tokenResponse;
+    }
+
+    private void RejectTokenError(
+        HttpTokenAcquisitionRequest request,
+        HttpResponseMessage response,
+        OAuthTokenResponse tokenResponse)
+    {
         if (string.Equals(tokenResponse.Error, "invalid_grant", StringComparison.OrdinalIgnoreCase))
         {
             cache.Invalidate(request.ClientName);
@@ -128,16 +149,21 @@ internal sealed class HttpTokenAcquirer(
         }
 
         if (string.IsNullOrWhiteSpace(tokenResponse.AccessToken))
-        {
             throw new InvalidOperationException("Token endpoint returned an empty access_token.");
-        }
+    }
 
+    private CachedHttpToken Store(
+        HttpTokenAcquisitionRequest request,
+        string cacheKey,
+        OAuthTokenResponse tokenResponse,
+        RefreshChoice refresh)
+    {
         var stored = new CachedHttpToken
         {
-            AccessToken = tokenResponse.AccessToken,
+            AccessToken = tokenResponse.AccessToken!,
             TokenType = string.IsNullOrWhiteSpace(tokenResponse.TokenType) ? "Bearer" : tokenResponse.TokenType,
             ExpiresAt = time.GetUtcNow().Add(HttpTokenLifetime.FromExpiresIn(tokenResponse.ExpiresIn)),
-            RefreshToken = tokenResponse.RefreshToken ?? (useRefresh ? refreshToken : null),
+            RefreshToken = tokenResponse.RefreshToken ?? (refresh.UseRefresh ? refresh.Token : null),
         };
         cache.Set(request.ClientName, cacheKey, stored);
         return stored;
